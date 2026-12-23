@@ -24,9 +24,7 @@ import uuid
 import zipfile
 from time import gmtime, strftime
 import json
-from urllib.parse import unquote
-from urllib.parse import urlparse
-from urllib.parse import parse_qs
+from urllib.parse import unquote, urlparse, parse_qs
 import requests
 
 from flask import (
@@ -1041,7 +1039,6 @@ def handle_getests():
 @kobo.route("/v1/products/<dummy>/nextread", methods=["GET", "POST"])
 @kobo.route("/v1/products/<dummy>/reviews", methods=["GET", "POST"])
 @kobo.route("/v1/user/reviews", methods=["GET", "POST"])
-#http://books.luxorhodde.net/kobo/c0f232f5826208f9fb2f51886f1b492f/v1/user/reviews?ProductIds=f76badd7-3cd9-45fc-9b1f-e2cf3c39616f
 def HandleBookProductRequest(dummy=None):
     parsed_url = urlparse(request.url)
     params = parse_qs(parsed_url.query)

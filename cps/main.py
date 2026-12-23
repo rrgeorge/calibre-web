@@ -77,7 +77,7 @@ def main():
     app.register_blueprint(gdrive)
     app.register_blueprint(editbook)
     if kobo_available:
-        limiter.limit("3/minute", key_func=get_remote_address)(kobo)
+        limiter.limit("10/minute", key_func=get_remote_address)(kobo)
         app.register_blueprint(kobo)
         app.register_blueprint(kobo_auth)
     if oauth_available:
