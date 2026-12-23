@@ -35,6 +35,8 @@ from flask_babel import gettext as _
 from cps.kobo_sync_status import remove_synced_book
 from cps.ub import init_db_thread
 from cps.file_helper import get_temp_dir
+from cps.binary_helper import resolve_binary_path, SUPPORTED_KEPUBIFY_BINARIES
+from cps.embed_helper import run_calibredb
 
 from cps.tasks.mail import TaskEmail
 from cps import gdriveutils, helper
@@ -167,10 +169,12 @@ class TaskConvert(CalibreTask):
                          book_id,
                          format_new_ext)
 
-            if config.config_kepubifypath and format_old_ext == '.epub' and format_new_ext == '.kepub':
+            kepubify_binary = resolve_binary_path(config.config_kepubifypath, SUPPORTED_KEPUBIFY_BINARIES)
+            if kepubify_binary and format_old_ext == '.epub' and format_new_ext == '.kepub':
                 check, error_message = self._convert_kepubify(file_path,
                                                               format_old_ext,
-                                                              format_new_ext)
+                                                              format_new_ext,
+                                                              kepubify_binary)
             else:
                 # check if calibre converter-executable is existing
                 if not os.path.exists(config.config_converterpath):
@@ -218,16 +222,19 @@ class TaskConvert(CalibreTask):
         self._handleError(error_message)
         return
 
-    def _convert_kepubify(self, file_path, format_old_ext, format_new_ext):
+    def _convert_kepubify(self, file_path, format_old_ext, format_new_ext, kepubify_binary):
         if config.config_embed_metadata and config.config_binariesdir:
             tmp_dir, temp_file_name = helper.do_calibre_export(self.book_id, format_old_ext[1:])
+            if tmp_dir is None:
+                log.error('Metadata export failed during kepub conversion: %s', temp_file_name)
+                return 1, N_('Metadata export failed: %(error)s', error=temp_file_name)
             filename = os.path.join(tmp_dir, temp_file_name + format_old_ext)
             temp_file_path = tmp_dir
         else:
             filename = file_path + format_old_ext
             temp_file_path = os.path.dirname(file_path)
         quotes = [1, 3]
-        command = [config.config_kepubifypath, filename, '-o', temp_file_path, '-i']
+        command = [kepubify_binary, filename, '-o', temp_file_path, '-i']
         try:
             p = process_open(command, quotes)
         except OSError as e:
@@ -272,19 +279,14 @@ class TaskConvert(CalibreTask):
 
                 opf_command = [calibredb_binarypath, 'show_metadata', '--as-opf', str(self.book_id),
                                '--with-library', library_path]
-                p = process_open(opf_command, quotes, my_env, newlines=False)
-                lines = list()
-                while p.poll() is None:
-                    lines.append(p.stdout.readline())
-                check = p.returncode
-                calibre_traceback = p.stderr.readlines()
+                check, opf_content, calibre_traceback = run_calibredb(opf_command, quotes, my_env, newlines=False)
                 if check == 0:
                     path_tmp_opf = os.path.join(tmp_dir, "metadata_" + str(uuid4()) + ".opf")
                     with open(path_tmp_opf, 'wb') as fd:
-                        fd.write(b''.join(lines))
+                        fd.write(opf_content)
                 else:
                     error_message = ""
-                    for ele in calibre_traceback:
+                    for ele in calibre_traceback.splitlines():
                         ele = ele.decode('utf-8', errors="ignore").strip('\n')
                         log.debug(ele)
                         if not ele.startswith('Traceback') and not ele.startswith('  File'):

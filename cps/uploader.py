@@ -28,14 +28,10 @@ from .string_helper import strip_whitespaces
 
 log = logger.create()
 
-try:
-    from wand.image import Image, Color
-    from wand import version as ImageVersion
-    from wand.exceptions import PolicyError
-    use_generic_pdf_cover = False
-except (ImportError, RuntimeError) as e:
-    log.debug('Cannot import Image, generating pdf covers for pdf uploads will not work: %s', e)
-    use_generic_pdf_cover = True
+from .imagemagick import Image, Color, ImageVersion, PolicyError, use_pdf_cover, pdf_import_error
+use_generic_pdf_cover = not use_pdf_cover
+if use_generic_pdf_cover:
+    log.debug('Cannot import Image, generating pdf covers for pdf uploads will not work: %s', pdf_import_error)
 
 try:
     from pypdf import PdfReader
@@ -55,7 +51,7 @@ except ImportError as ex:
             from pypdf.generic import NullObject
             use_pdf_meta = True
         except ImportError as e:
-            log.debug('Cannot import PyPDF3/PyPDF2, extracting pdf metadata will not work: %s / %s', e)
+            log.debug('Cannot import PyPDF3/PyPDF2, extracting pdf metadata will not work: %s', e)
             use_pdf_meta = False
 
 try:
@@ -64,6 +60,13 @@ try:
 except ImportError as e:
     log.debug('Cannot import epub, extracting epub metadata will not work: %s', e)
     use_epub_meta = False
+
+try:
+    from . import mobi
+    use_mobi_meta = True
+except ImportError as e:
+    log.debug('Cannot import mobi, extracting mobi metadata will not work: %s', e)
+    use_mobi_meta = False
 
 try:
     from . import fb2
@@ -88,6 +91,8 @@ def process(tmp_file_path, original_file_name, original_file_extension, rar_exec
             meta = pdf_meta(tmp_file_path, original_file_name, original_file_extension, no_cover)
         elif extension_upper in [".KEPUB", ".EPUB"] and use_epub_meta is True:
             meta = epub.get_epub_info(tmp_file_path, original_file_name, original_file_extension, no_cover)
+        elif extension_upper in [".MOBI", ".AZW", ".AZW3", ".PRC", ".POBI"] and use_mobi_meta is True:
+            meta = mobi.get_mobi_info(tmp_file_path, original_file_name, original_file_extension, no_cover)
         elif ".FB2" == extension_upper and use_fb2_meta is True:
             meta = fb2.get_fb2_info(tmp_file_path, original_file_extension)
         elif extension_upper in ['.CBZ', '.CBT', '.CBR', ".CB7"]:

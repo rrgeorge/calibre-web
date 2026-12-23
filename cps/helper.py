@@ -30,10 +30,11 @@ import requests
 import unidecode
 from uuid import uuid4
 
-from flask import send_from_directory, make_response, abort, url_for, Response, request
+from flask import send_from_directory, make_response, abort, url_for, Response, request, after_this_request
 from flask_babel import gettext as _
 from flask_babel import lazy_gettext as N_
 from flask_babel import get_locale
+from flask_babel import force_locale
 from .cw_login import current_user
 from sqlalchemy.sql.expression import true, false, and_, or_, text, func
 from sqlalchemy.exc import InvalidRequestError, OperationalError
@@ -58,6 +59,7 @@ from . import logger, config, db, ub, fs
 from . import gdriveutils as gd
 from .constants import (STATIC_DIR as _STATIC_DIR, CACHE_TYPE_THUMBNAILS, THUMBNAIL_TYPE_COVER, THUMBNAIL_TYPE_SERIES,
                         SUPPORTED_CALIBRE_BINARIES)
+from .binary_helper import resolve_binary_path, SUPPORTED_UNRAR_BINARIES
 from .subproc_wrapper import process_wait
 from .services.worker import WorkerThread
 from .tasks.mail import TaskEmail
@@ -68,15 +70,9 @@ from .epub_helper import get_content_opf, create_new_metadata_backup, updateEpub
 from .embed_helper import do_calibre_export
 
 log = logger.create()
-
-try:
-    from wand.image import Image
-    from wand.exceptions import MissingDelegateError, BlobError
-    use_IM = True
-except (ImportError, RuntimeError) as e:
-    log.debug('Cannot import Image, generating covers from non jpg files will not work: %s', e)
-    use_IM = False
-    MissingDelegateError = BaseException
+from .imagemagick import Image, MissingDelegateError, BlobError, use_IM, import_error as im_import_error
+if not use_IM:
+    log.debug('Cannot import Image, generating covers from non jpg files will not work: %s', im_import_error)
 
 
 # Convert existing book entry to new format
@@ -127,23 +123,47 @@ def send_test_mail(ereader_mail, user_name):
 
 
 # Send registration email or password reset email, depending on parameter resend (False means welcome email)
-def send_registration_mail(e_mail, user_name, default_password, resend=False):
-    txt = "Hi %s!\r\n" % user_name
-    if not resend:
-        txt += "Your account at Calibre-Web has been created.\r\n"
-    txt += "Please log in using the following information:\r\n"
-    txt += "Username: %s\r\n" % user_name
-    txt += "Password: %s\r\n" % default_password
-    txt += "Don't forget to change your password after your first login.\r\n"
-    txt += "Regards,\r\n\r\n"
-    txt += "Calibre-Web"
+def send_registration_mail(e_mail, user_name, default_password, resend=False, locale=None):
+    with force_locale(locale or config.config_default_locale):
+        txt = _("Hi %(name)s!", name=user_name) + "\r\n"
+        if not resend:
+            txt += _("Your account at Calibre-Web has been created.") + "\r\n"
+        txt += _("Please log in using the following information:") + "\r\n"
+        txt += _("Username: %(name)s", name=user_name) + "\r\n"
+        txt += _("Password: %(password)s", password=default_password) + "\r\n"
+        txt += _("Don't forget to change your password after your first login.") + "\r\n"
+        txt += _("Regards") + "\r\n\r\n"
+        txt += "Calibre-Web"
+        subject = _('Get Started with Calibre-Web')
     WorkerThread.add(None, TaskEmail(
-        subject=_('Get Started with Calibre-Web'),
+        subject=subject,
         filepath=None,
         attachment=None,
         settings=config.get_mail_settings(),
         recipient=e_mail,
         task_message=N_("Registration Email for user: %(name)s", name=user_name),
+        text=txt
+    ))
+    return
+
+
+def send_password_reset_mail(e_mail, user_name, reset_link, locale=None):
+    with force_locale(locale or config.config_default_locale):
+        txt = _("Hi %(name)s!", name=user_name) + "\r\n"
+        txt += _("You requested a password reset for your Calibre-Web account.") + "\r\n"
+        txt += _("Use the following link to set a new password:") + "\r\n"
+        txt += reset_link + "\r\n"
+        txt += _("If you did not request this, you can ignore this email.") + "\r\n"
+        txt += _("Regards") + "\r\n\r\n"
+        txt += "Calibre-Web"
+        subject = _('Reset your Calibre-Web password')
+    WorkerThread.add(None, TaskEmail(
+        subject=subject,
+        filepath=None,
+        attachment=None,
+        settings=config.get_mail_settings(),
+        recipient=e_mail,
+        task_message=N_("Password reset email for user: %(name)s", name=user_name),
         text=txt
     ))
     return
@@ -411,7 +431,7 @@ def rename_all_files_on_change(one_book, new_path, old_path, all_new_name, gdriv
                 gd.moveGdriveFileRemote(g_file, all_new_name + '.' + file_format.format.lower())
                 gd.updateDatabaseOnEdit(g_file['id'], all_new_name + '.' + file_format.format.lower())
             else:
-                log.error("File {} not found on gdrive"
+                log.error("File {}/{} not found on gdrive"
                           .format(old_path, file_format.name + '.' + file_format.format.lower()))
 
         # change name in Database
@@ -436,7 +456,27 @@ def rename_author_path(first_author, old_author_dir, renamed_author, calibre_pat
                 os.rename(old_author_path, new_author_path)
             except OSError:
                 try:
-                    shutil.move(old_author_path, new_author_path)
+                    if os.path.exists(new_author_path) and os.path.samefile(old_author_path, new_author_path):
+                        temporary_path = old_author_path + "." + str(uuid4())
+                        os.rename(old_author_path, temporary_path)
+                        try:
+                            os.rename(temporary_path, new_author_path)
+                        except OSError:
+                            os.rename(temporary_path, old_author_path)
+                            raise
+                    elif os.path.isdir(new_author_path):
+                        # shutil.move would nest the old author folder inside the destination.
+                        for source_dir, _, files in os.walk(old_author_path, topdown=False):
+                            destination_dir = os.path.join(
+                                new_author_path, os.path.relpath(source_dir, old_author_path)
+                            )
+                            os.makedirs(destination_dir, exist_ok=True)
+                            for filename in files:
+                                shutil.move(os.path.join(source_dir, filename),
+                                            os.path.join(destination_dir, filename))
+                            os.rmdir(source_dir)
+                    else:
+                        shutil.move(old_author_path, new_author_path)
                 except OSError as ex:
                     log.error("Rename author from: %s to %s: %s", old_author_path, new_author_path, ex)
                     log.error_or_exception(ex)
@@ -543,6 +583,8 @@ def move_files_on_change(calibre_path, new_author_dir, new_titledir, localbook, 
         else:
             # Check new path is not valid path
             if not os.path.exists(new_path):
+                # Ensure destination author folder exists before moving
+                os.makedirs(os.path.dirname(new_path), exist_ok=True)
                 # move original path to new path
                 log.debug("Moving title: %s to %s", path, new_path)
                 shutil.move(path, new_path)
@@ -595,11 +637,28 @@ def reset_password(user_id):
         password = generate_random_password(config.config_password_min_length)
         existing_user.password = generate_password_hash(password)
         ub.session.commit()
-        send_registration_mail(existing_user.email, existing_user.name, password, True)
+        send_registration_mail(existing_user.email, existing_user.name, password, True, existing_user.locale)
         return 1, existing_user.name
     except Exception:
         ub.session.rollback()
         return 0, None
+
+
+def create_password_reset_token(user_id, expiration_minutes=30):
+    auth_token = ub.RemoteAuthToken()
+    auth_token.user_id = user_id
+    auth_token.expiration = datetime.now() + timedelta(minutes=expiration_minutes)
+    auth_token.token_type = 2
+    try:
+        ub.session.query(ub.RemoteAuthToken).filter(ub.RemoteAuthToken.user_id == user_id).\
+            filter(ub.RemoteAuthToken.token_type == 2).delete()
+        ub.session.add(auth_token)
+        ub.session.commit()
+        return auth_token.auth_token
+    except (OperationalError, InvalidRequestError) as err:
+        ub.session.rollback()
+        log.error_or_exception(err)
+        return None
 
 
 def generate_random_password(min_length):
@@ -935,6 +994,11 @@ def do_download_file(book, book_format, client, data, headers):
                     filename, download_name = do_kepubify_metadata_replace(book, output)
                 elif book_format != "kepub" and config.config_binariesdir:
                     filename, download_name = do_calibre_export(book.id, book_format)
+                    if filename is None:
+                        log.warning('Metadata export failed for book id %s. Falling back to original file: %s',
+                                    book.id, download_name)
+                        filename = os.path.dirname(output)
+                        download_name = book_name
             else:
                 return gd.do_gdrive_download(df, headers)
         else:
@@ -953,9 +1017,25 @@ def do_download_file(book, book_format, client, data, headers):
                                                                                       book_name + "." + book_format))
         elif book_format != "kepub" and config.config_binariesdir and config.config_embed_metadata:
             filename, download_name = do_calibre_export(book.id, book_format)
+            if filename is None:
+                log.warning('Metadata export failed for book id %s. Falling back to original file: %s',
+                            book.id, download_name)
+                filename = os.path.join(config.get_book_path(), book.path)
+                download_name = book_name
         else:
             download_name = book_name
 
+    # Clean up staged copies in the instance temp directory after the response is sent
+    # (kepubify / calibre-export branches) so the temp dir does not grow unbounded.
+    if filename == get_temp_dir():
+        _tmp_path = os.path.join(filename, download_name + "." + book_format)
+        @after_this_request
+        def _cleanup_staged_download(resp):
+            try:
+                os.remove(_tmp_path)
+            except OSError as ex:
+                log.warning('Failed to remove staged download %s: %s', _tmp_path, ex)
+            return resp
     response = make_response(send_from_directory(filename, download_name + "." + book_format))
     # ToDo Check headers parameter
     for element in headers:
@@ -988,12 +1068,12 @@ def check_unrar(unrar_location):
     if not unrar_location:
         return
 
-    if not os.path.exists(unrar_location):
-        return _('UnRar binary file not found')
+    unrar_binary = resolve_binary_path(unrar_location, SUPPORTED_UNRAR_BINARIES)
+    if not unrar_binary:
+        return _('Please specify a valid UnRar directory')
 
     try:
-        unrar_location = [unrar_location]
-        value = process_wait(unrar_location, pattern='UNRAR (.*) freeware')
+        value = process_wait([unrar_binary], pattern='UNRAR (.*) freeware')
         if value:
             version = value.group(1)
             log.debug("UnRar version %s", version)
@@ -1091,14 +1171,17 @@ def get_download_link(book_id, book_format, client):
             file_name = book.title
             if len(book.authors) > 0:
                 file_name = file_name + ' - ' + book.authors[0].name
+            original_name = file_name
+            file_name = get_valid_filename(file_name, replace_whitespace=False, force_unidecode=True)
             if client == "kindle":
-                file_name = get_valid_filename(file_name, replace_whitespace=False, force_unidecode=True)
+                quoted_file_name = file_name
             else:
-                file_name = quote(get_valid_filename(file_name, replace_whitespace=False))
+                native_name = get_valid_filename(original_name, replace_whitespace=False, force_unidecode=False)
+                quoted_file_name = quote(native_name)
             headers = Headers()
             headers["Content-Type"] = mimetypes.types_map.get('.' + book_format, "application/octet-stream")
             headers["Content-Disposition"] = ('attachment; filename="{}.{}"; filename*=UTF-8\'\'{}.{}').format(
-                file_name, book_format, file_name, book_format)
+                file_name, book_format, quoted_file_name, book_format)
             return do_download_file(book, book_format, client, data1, headers)
     else:
         log.error("Book id {} not found for downloading".format(book_id))
